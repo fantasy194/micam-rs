@@ -12,6 +12,7 @@ use tracing::{debug, error, info, warn};
 
 const VIDEO_H264: u32 = 4;
 const VIDEO_H265: u32 = 5;
+pub const AUDIO_OPUS: u32 = 1032;
 const MIOT_CAMERA_CLIENT_ID: &str = OAUTH2_CLIENT_ID;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 8;
 
@@ -354,6 +355,7 @@ pub fn codec_name(codec_id: u32) -> Option<&'static str> {
     match codec_id {
         VIDEO_H264 => Some("h264"),
         VIDEO_H265 => Some("hevc"),
+        AUDIO_OPUS => Some("opus"),
         _ => None,
     }
 }
