@@ -16,6 +16,8 @@ use url::Url;
 pub mod miloco;
 pub mod native_miot;
 pub mod oauth;
+#[cfg(any(unix, test))]
+mod opus;
 
 const DEFAULT_FFMPEG_HWACCEL: &str = "cuda";
 const DEFAULT_FFMPEG_VIDEO_ENCODER: &str = "h264_nvenc";
@@ -369,13 +371,50 @@ impl RtspBridge {
         let (_source, mut frames) = native_miot::NativeMiotSource::start(&native_config)
             .context("failed to start native MIoT source")?;
         info!("Native MIoT source started");
+        let mut last_video = tokio::time::Instant::now();
+        let mut last_audio = None;
+        let mut last_seq = None;
+        let mut audio_started = false;
+        let audio_requested = cfg!(unix) && native_config.enable_audio;
+        #[cfg(unix)]
+        let mut ogg = opus::OpusStream::new()?;
 
         loop {
-            let frame = tokio::time::timeout(Duration::from_secs(60), frames.recv())
-                .await
-                .map_err(|_| anyhow!("native MIoT data receive timeout"))?
-                .ok_or_else(|| anyhow!("native MIoT frame channel closed"))?;
+            let frame =
+                tokio::time::timeout_at(last_video + Duration::from_secs(60), frames.recv())
+                    .await
+                    .map_err(|_| anyhow!("native MIoT data receive timeout"))?
+                    .ok_or_else(|| anyhow!("native MIoT frame channel closed"))?;
 
+            if audio_started
+                && last_audio
+                    .is_some_and(|t: tokio::time::Instant| t.elapsed() > Duration::from_secs(15))
+            {
+                return Err(anyhow!("native Opus stream stalled"));
+            }
+            if frame.codec_id == native_miot::AUDIO_OPUS {
+                if !audio_requested || last_seq == Some(frame.sequence) {
+                    continue;
+                }
+                last_seq = Some(frame.sequence);
+                last_audio = Some(tokio::time::Instant::now());
+                // A camera may send its first keyframe before the first Opus packet.
+                // FFmpeg cannot add a track to an existing RTSP announcement.
+                if !audio_started && self.process.is_some() {
+                    self.stop_ffmpeg().await;
+                    self.waiting_for_keyframe = true;
+                    last_audio = Some(tokio::time::Instant::now());
+                }
+                #[cfg(unix)]
+                if let Some(socket) = self.process.as_mut().and_then(|p| p.audio.as_mut()) {
+                    let page = ogg.packet(frame.data)?;
+                    tokio::time::timeout(Duration::from_secs(5), socket.write_all(&page))
+                        .await
+                        .context("Opus pipe timeout")??;
+                }
+                continue;
+            }
+            last_video = tokio::time::Instant::now();
             if self.config.video_codec == "auto" {
                 self.config.video_codec = frame.codec.to_string();
             }
@@ -390,7 +429,10 @@ impl RtspBridge {
                 }
             }
 
-            self.ensure_ffmpeg_started().await?;
+            if self.process.is_none() {
+                audio_started = last_audio.is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                self.start_ffmpeg(audio_started).await?;
+            }
             self.write_to_ffmpeg(&frame.data).await?;
         }
     }
@@ -474,14 +516,30 @@ impl RtspBridge {
         self.cookie_jar.cookies(&cookie_url)
     }
 
-    async fn start_ffmpeg(&mut self) -> Result<()> {
-        let args = build_ffmpeg_args(&self.config.ffmpeg_options());
-        info!("Starting FFmpeg: ffmpeg {}", args.join(" "));
+    async fn start_ffmpeg(&mut self, with_opus: bool) -> Result<()> {
+        let mut args = build_ffmpeg_args(&self.config.ffmpeg_options());
+        let mut cmd = Command::new("ffmpeg");
+        cmd.stdout(Stdio::null());
+        #[cfg(unix)]
+        let audio = if with_opus {
+            use std::os::fd::OwnedFd;
+            // The RTSP publisher never writes stdout. Supply a readable socket there
+            // for pipe:1 so raw video and Ogg never mix or require a listening port.
+            let (tx, rx) = std::os::unix::net::UnixStream::pair()?;
+            tx.set_nonblocking(true)?;
+            cmd.stdout(Stdio::from(OwnedFd::from(rx)));
+            Some(tokio::net::UnixStream::from_std(tx)?)
+        } else {
+            None
+        };
+        if with_opus {
+            add_opus_input(&mut args);
+        }
+        info!("Starting FFmpeg (native Opus: {with_opus})");
 
-        let mut child = Command::new("ffmpeg")
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to start FFmpeg")?;
@@ -493,6 +551,8 @@ impl RtspBridge {
         let stderr = child.stderr.take();
 
         self.process = Some(FfmpegProcess {
+            #[cfg(unix)]
+            audio,
             child,
             stdin,
             stderr,
@@ -503,7 +563,7 @@ impl RtspBridge {
 
     async fn ensure_ffmpeg_started(&mut self) -> Result<()> {
         if self.process.is_none() {
-            self.start_ffmpeg().await?;
+            self.start_ffmpeg(false).await?;
         }
         Ok(())
     }
@@ -527,6 +587,8 @@ impl RtspBridge {
             return;
         };
 
+        #[cfg(unix)]
+        drop(process.audio.take());
         let _ = process.stdin.shutdown().await;
 
         match tokio::time::timeout(Duration::from_secs(5), process.child.wait()).await {
@@ -547,7 +609,37 @@ impl RtspBridge {
     }
 }
 
+fn add_opus_input(args: &mut Vec<String>) {
+    // Limit startup probing: the same SDK callback feeds both inputs.
+    let duration = args.iter().position(|v| v == "-analyzeduration").unwrap();
+    args[duration + 1] = "500000".into();
+    let video = args.iter().position(|v| v == "pipe:0").unwrap();
+    args.splice(
+        video + 1..video + 1,
+        [
+            "-thread_queue_size",
+            "128",
+            "-analyzeduration",
+            "1",
+            "-probesize",
+            "32",
+            "-f",
+            "ogg",
+            "-i",
+            "pipe:1",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+}
+
 struct FfmpegProcess {
+    #[cfg(unix)]
+    audio: Option<tokio::net::UnixStream>,
     child: Child,
     stdin: ChildStdin,
     stderr: Option<ChildStderr>,
@@ -568,6 +660,36 @@ impl FfmpegProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opus_uses_a_second_input_and_explicit_maps() {
+        let mut args = vec![
+            "-analyzeduration",
+            "20000000",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "copy",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        add_opus_input(&mut args);
+        for (key, value) in [
+            ("-i", "pipe:0"),
+            ("-i", "pipe:1"),
+            ("-f", "ogg"),
+            ("-map", "0:v:0"),
+            ("-map", "1:a:0"),
+            ("-c:v", "copy"),
+        ] {
+            assert!(has_pair(&args, key, value));
+        }
+        assert_eq!(
+            native_miot::codec_name(native_miot::AUDIO_OPUS),
+            Some("opus")
+        );
+    }
 
     #[test]
     fn detects_h264_idr_keyframe() {
